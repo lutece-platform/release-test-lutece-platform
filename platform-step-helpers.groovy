@@ -708,9 +708,14 @@ def prereleaseProblems(List declared) {
 }
 
 /**
- * Runs the tests of a resource and fails with the failed test classes and the first failure lines. The work tree is then restored.
+ * Runs the tests of a resource and fails with the failed test classes and the first failure lines. The tests run on the parent chosen in
+ * the releaser, the one of the release commit : a tag whose parent no longer resolves is tested as it will be released. The work tree is
+ * then restored.
  */
 def runTests(String workDir, resource) {
+    if (resource.parentVersion) {
+        setParentVersion(workDir, resource.parentVersion)
+    }
     dir(workDir) {
         echo "Running the tests of ${resource.artifactId}"
         runLogged(resource, 'Tests (mvn test)', "mvn -s ${env.MAVEN_SETTINGS_XML} clean lutece:exploded antrun:run -Dlutece-test-hsql test -q")
@@ -801,7 +806,8 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
     }
     if (mustRunTests(resource)) {
         def headSha = sh(script: "git -C '${workDir}' rev-parse HEAD", returnStdout: true).trim()
-        if (resource.verifiedCommit && resource.verifiedCommit == headSha) {
+        // A parent chosen in the releaser is not part of the verified commit : the tests run again
+        if (resource.verifiedCommit && resource.verifiedCommit == headSha && !resource.parentVersion) {
             appendReport("${coordinates(resource)} : tests skipped, commit ${shortSha(headSha)} already tested by the verification")
         } else {
             runTests(workDir, resource)
@@ -1249,14 +1255,19 @@ def checkTagAbsent(String workDir, resource) {
 /**
  * Verifies one resource as its release would build it, without committing nor pushing anything : clone, tests (plugins and core), versions
  * set, SNAPSHOT artifacts, compilation and packaging of the release profile, tag. The aggregate is verified on its current POM, which still
- * references the SNAPSHOT versions of the components of the step : its SNAPSHOT checks are skipped. Returns the status (OK, TO_FIX,
- * WARNING), the commit verified (head of the branch at clone time, or commit of the sourceTag the resource is released from) and the result
- * of each check.
+ * references the SNAPSHOT versions of the components of the step : its SNAPSHOT checks are skipped. At a step that only updates its POM,
+ * only the clone blocks : the other checks are warnings for the last step. Returns the status (OK, TO_FIX, WARNING), the commit verified
+ * (head of the branch at clone time, or commit of the sourceTag the resource is released from) and the result of each check.
  */
 def verifyResource(resource, boolean isAggregate) {
     def precheck = isPrecheck()
     def result = [status: 'OK', version: precheck ? resource.currentVersion : resource.targetVersion, commit: '', checks: []]
-    if (isAggregate) {
+    // Aggregate not released by this step : its build only informs the last step
+    def pomOnly = isAggregate && !isAggregateReleased()
+    def toFix = pomOnly ? 'WARNING' : 'TO_FIX'
+    if (pomOnly) {
+        result.note = 'POM only at this step, its build is checked for the last step'
+    } else if (isAggregate) {
         result.note = 'verified before the version updates'
     }
     if (precheck) {
@@ -1279,12 +1290,12 @@ def verifyResource(resource, boolean isAggregate) {
     } else {
         withJdk(detectTargetJdk(workDir)) {
             if (mustRunTests(resource)) {
-                result.checks << runCheck('tests', 'TO_FIX') { runTests(workDir, resource) }
+                result.checks << runCheck('tests', toFix) { runTests(workDir, resource) }
                 cleanWorkTree(workDir)
             }
             def versions = [status: 'OK']
             if (!precheck) {
-                versions = runCheck('versions', 'TO_FIX') {
+                versions = runCheck('versions', toFix) {
                     if (resource.parentVersion && !isAggregate) {
                         setParentVersion(workDir, resource.parentVersion)
                     }
@@ -1316,7 +1327,7 @@ def verifyResource(resource, boolean isAggregate) {
                     }
                     result.checks << runCheck('transitive-snapshot-dependencies', 'WARNING') { checkNoTransitiveSnapshot(workDir, resource, directProblems, ignored) }
                 }
-                result.checks << runCheck('build', 'TO_FIX') {
+                result.checks << runCheck('build', toFix) {
                     dir(workDir) {
                         runLogged(resource, 'Build of the release profile, nothing pushed (mvn clean verify)', "mvn -s ${env.MAVEN_SETTINGS_XML} -q clean verify -DperformRelease=true -DskipTests")
                     }
@@ -1325,10 +1336,10 @@ def verifyResource(resource, boolean isAggregate) {
             if (precheck) {
                 result.checks << runCheck('something-to-release', 'WARNING') { checkSomethingToRelease(workDir, resource) }
             } else {
-                result.checks << runCheck('tag', 'TO_FIX') { checkTagAbsent(workDir, resource) }
+                result.checks << runCheck('tag', toFix) { checkTagAbsent(workDir, resource) }
             }
             if (plan().releaseType == 'STABLE') {
-                result.checks << runCheck('untested-commits', 'TO_FIX') { checkUntestedCommits(workDir, resource, result.version, result) }
+                result.checks << runCheck('untested-commits', toFix) { checkUntestedCommits(workDir, resource, result.version, result) }
             }
         }
         cleanWorkTree(workDir)
