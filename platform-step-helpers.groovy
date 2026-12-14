@@ -570,7 +570,7 @@ def cloneResource(resource) {
     def workDir = "${env.WORK_DIR}/${resource.artifactId}".toString()
     sh "rm -rf '${workDir}'"
     withRepositoryUrl(resource.scmUrl) { authUrl ->
-        runLogged(resource, "Clone of ${resource.branch}", "git clone --branch '${resource.branch}' \"${authUrl}\" '${workDir}'")
+        runLogged(resource, "Clone of ${resource.branch}", gitNetFunction() + "gitNet clone --branch '${resource.branch}' \"${authUrl}\" '${workDir}'")
     }
     dir(workDir) {
         sh "git remote set-url origin '${resource.scmUrl.replaceFirst('^scm:git:', '')}'"
@@ -596,10 +596,44 @@ def remoteBranchSha(String workDir, String scmUrl, String branch) {
     withRepositoryUrl(scmUrl) { authUrl ->
         dir(workDir) {
             // A failed ls-remote must fail here, not read as a missing branch
-            sha = sh(script: "out=\$(git ls-remote \"${authUrl}\" 'refs/heads/${branch}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
+            sha = sh(script: gitNetFunction() + "out=\$(gitNet ls-remote \"${authUrl}\" 'refs/heads/${branch}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
         }
     }
     return sha
+}
+
+/**
+ * Shell function gitNet, to put before a command that reaches a remote : it runs git, then again up to two times, 30 s then 60 s later, when
+ * the failure is a network one (proxy, connection) ; any other failure is returned at once. A push already received by the remote is
+ * up to date the next time, so a retried push never publishes twice. The output of git is kept for the callers that read it.
+ */
+def gitNetFunction() {
+    return '''
+gitNet() {
+    attempt=1
+    while :; do
+        err=$(mktemp)
+        if LC_ALL=C git "$@" 2> "$err"; then
+            cat "$err" >&2
+            rm -f "$err"
+            return 0
+        else
+            rc=$?
+        fi
+        cat "$err" >&2
+        if [ "$attempt" -lt 3 ] && grep -qE 'unable to access|Could not resolve host|Failed to connect|Connection (timed out|reset|refused)|CONNECT tunnel failed|Proxy CONNECT aborted|early EOF|RPC failed|remote end hung up' "$err" \\
+                && ! grep -qE 'returned error: 40[0-9]' "$err"; then
+            rm -f "$err"
+            echo "Network failure, attempt $((attempt + 1)) in $((attempt * 30)) s" >&2
+            sleep $((attempt * 30))
+            attempt=$((attempt + 1))
+        else
+            rm -f "$err"
+            return $rc
+        fi
+    done
+}
+'''
 }
 
 /**
@@ -610,7 +644,7 @@ def checkMasterMerge(String workDir, resource, String ref) {
     def mergeDir = "${workDir}-master-merge"
     withRepositoryUrl(resource.scmUrl) { authUrl ->
         dir(workDir) {
-            sh "git fetch -q \"${authUrl}\" '+refs/heads/${resource.masterBranch}:refs/releaser/master'"
+            sh gitNetFunction() + "gitNet fetch -q \"${authUrl}\" '+refs/heads/${resource.masterBranch}:refs/releaser/master'"
         }
     }
     def conflicts = ''
@@ -648,8 +682,8 @@ def checkoutSourceTag(String workDir, resource) {
     def sha = ''
     withRepositoryUrl(resource.scmUrl) { authUrl ->
         dir(workDir) {
-            runLogged(resource, "Checkout of tag ${sourceTag}", """
-                git fetch -q "${authUrl}" 'refs/tags/${sourceTag}:refs/tags/${sourceTag}'
+            runLogged(resource, "Checkout of tag ${sourceTag}", gitNetFunction() + """
+                gitNet fetch -q "${authUrl}" 'refs/tags/${sourceTag}:refs/tags/${sourceTag}'
                 git checkout -q --detach 'refs/tags/${sourceTag}^{commit}'
             """)
             sha = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
@@ -913,9 +947,9 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
         withRepositoryUrl(resource.scmUrl) { authUrl ->
             dir(workDir) {
                 if (sourceTag) {
-                    runLogged(resource, "Push of tag ${tag}", "git push \"${authUrl}\" 'refs/tags/${tag}'")
+                    runLogged(resource, "Push of tag ${tag}", gitNetFunction() + "gitNet push \"${authUrl}\" 'refs/tags/${tag}'")
                 } else {
-                    runLogged(resource, "Push of ${resource.branch} (${resource.nextSnapshotVersion}) and tag ${tag} (atomic)", "git push --atomic \"${authUrl}\" '${resource.branch}' 'refs/tags/${tag}'")
+                    runLogged(resource, "Push of ${resource.branch} (${resource.nextSnapshotVersion}) and tag ${tag} (atomic)", gitNetFunction() + "gitNet push --atomic \"${authUrl}\" '${resource.branch}' 'refs/tags/${tag}'")
                     published.branch = sh(script: "git rev-parse 'refs/heads/${resource.branch}'", returnStdout: true).trim()
                 }
                 published.tag = true
@@ -925,12 +959,12 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
         if (resource.masterBranch) {
             withRepositoryUrl(resource.scmUrl) { authUrl ->
                 dir(workDir) {
-                    runLogged(resource, "Fetch of ${resource.masterBranch}", "git fetch \"${authUrl}\" '${resource.masterBranch}:${resource.masterBranch}'")
+                    runLogged(resource, "Fetch of ${resource.masterBranch}", gitNetFunction() + "gitNet fetch \"${authUrl}\" '${resource.masterBranch}:${resource.masterBranch}'")
                     published.masterBefore = sh(script: "git rev-parse 'refs/heads/${resource.masterBranch}'", returnStdout: true).trim()
-                    runLogged(resource, "Merge of ${tag} into ${resource.masterBranch}", """
+                    runLogged(resource, "Merge of ${tag} into ${resource.masterBranch}", gitNetFunction() + """
                         git checkout '${resource.masterBranch}'
                         LC_ALL=C git merge -m "Merge ${tag} into ${resource.masterBranch}" '${tag}^{commit}'
-                        git push "${authUrl}" '${resource.masterBranch}'
+                        gitNet push "${authUrl}" '${resource.masterBranch}'
                     """)
                     published.master = sh(script: "git rev-parse 'refs/heads/${resource.masterBranch}'", returnStdout: true).trim()
                     sh "git checkout -q '${resource.branch}'"
@@ -959,7 +993,7 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
             commitNextSnapshot(workDir, resource)
             withRepositoryUrl(resource.scmUrl) { authUrl ->
                 dir(workDir) {
-                    runLogged(resource, "Push of ${resource.branch} on the next development version ${resource.nextSnapshotVersion}", "git push \"${authUrl}\" '${resource.branch}'")
+                    runLogged(resource, "Push of ${resource.branch} on the next development version ${resource.nextSnapshotVersion}", gitNetFunction() + "gitNet push \"${authUrl}\" '${resource.branch}'")
                     published.branch = sh(script: "git rev-parse 'refs/heads/${resource.branch}'", returnStdout: true).trim()
                 }
             }
@@ -967,9 +1001,9 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
         if (sourceTag) {
             withRepositoryUrl(resource.scmUrl) { authUrl ->
                 dir(workDir) {
-                    runLogged(resource, "Merge of ${tag} into ${resource.branch}, content of ${resource.branch} kept", """
+                    runLogged(resource, "Merge of ${tag} into ${resource.branch}, content of ${resource.branch} kept", gitNetFunction() + """
                         git merge -s ours -m "Merge ${tag} into ${resource.branch} (content of ${resource.branch} kept)" '${tag}^{commit}'
-                        git push "${authUrl}" '${resource.branch}'
+                        gitNet push "${authUrl}" '${resource.branch}'
                     """)
                     published.branch = sh(script: "git rev-parse 'refs/heads/${resource.branch}'", returnStdout: true).trim()
                 }
@@ -1040,7 +1074,7 @@ def reconcilePublished(String workDir, resource, String tag, String originSha, M
         if (!published.tag) {
             withRepositoryUrl(resource.scmUrl) { authUrl ->
                 dir(workDir) {
-                    def remoteTag = sh(script: "out=\$(git ls-remote \"${authUrl}\" 'refs/tags/${tag}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
+                    def remoteTag = sh(script: gitNetFunction() + "out=\$(gitNet ls-remote \"${authUrl}\" 'refs/tags/${tag}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
                     published.tag = remoteTag as boolean
                 }
             }
@@ -1080,7 +1114,7 @@ def rollbackResource(String workDir, resource, String tag, String releaseSha, St
             if (published.tag) {
                 def remoteTagSha = null
                 try {
-                    remoteTagSha = sh(script: "out=\$(git ls-remote \"${authUrl}\" 'refs/tags/${tag}^{}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
+                    remoteTagSha = sh(script: gitNetFunction() + "out=\$(gitNet ls-remote \"${authUrl}\" 'refs/tags/${tag}^{}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
                 } catch (Throwable e) {
                     failed << "tag ${tag} : remote not readable, check it by hand"
                 }
@@ -1284,7 +1318,7 @@ def checkTagAbsent(String workDir, resource) {
     def sha = ''
     withRepositoryUrl(resource.scmUrl) { authUrl ->
         dir(workDir) {
-            sha = sh(script: "out=\$(git ls-remote \"${authUrl}\" 'refs/tags/${tag}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
+            sha = sh(script: gitNetFunction() + "out=\$(gitNet ls-remote \"${authUrl}\" 'refs/tags/${tag}') || exit 1; printf '%s\\n' \"\$out\" | cut -f1", returnStdout: true).trim()
         }
     }
     if (sha) {
@@ -1689,7 +1723,7 @@ def updateAggregatePom(aggregate) {
     } else {
         withRepositoryUrl(aggregate.scmUrl) { authUrl ->
             dir(workDir) {
-                runLogged(aggregate, "Push of the updated POM on ${aggregate.branch}", "git push \"${authUrl}\" '${aggregate.branch}'")
+                runLogged(aggregate, "Push of the updated POM on ${aggregate.branch}", gitNetFunction() + "gitNet push \"${authUrl}\" '${aggregate.branch}'")
             }
         }
         markPomUpdated()
