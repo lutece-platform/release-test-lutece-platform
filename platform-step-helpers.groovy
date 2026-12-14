@@ -194,11 +194,11 @@ def runLogged(resource, String label, String command) {
 
 /**
  * The useful lines of a failed command output, at most 15 : Maven [ERROR] lines without its generic help lines, git fatal and error lines,
- * rejected pushes.
+ * rejected pushes, merge conflicts.
  */
 def errorExcerpt(String outFile) {
     def excerpt = sh(script: """
-        grep -E '^\\[ERROR\\]|^(fatal|error|ERROR):|^ ! \\[' '${outFile}' \\
+        grep -E '^\\[ERROR\\]|^(fatal|error|ERROR):|^ ! \\[|^CONFLICT' '${outFile}' \\
           | grep -v -E '^\\[ERROR\\] *\$|-> \\[Help|^\\[ERROR\\] \\[Help|To see the full stack trace|Re-run Maven using|For more information about the errors' \\
           | cut -c1-300 | head -15 || true
     """, returnStdout: true).trim()
@@ -603,6 +603,39 @@ def remoteBranchSha(String workDir, String scmUrl, String branch) {
 }
 
 /**
+ * Fails when merging a commit into the master branch of a resource would conflict, as its stable release merges its tag there. The merge is
+ * tried in a temporary work tree on the fetched master and abandoned : nothing is committed nor pushed. The message lists the conflicts.
+ */
+def checkMasterMerge(String workDir, resource, String ref) {
+    def mergeDir = "${workDir}-master-merge"
+    withRepositoryUrl(resource.scmUrl) { authUrl ->
+        dir(workDir) {
+            sh "git fetch -q \"${authUrl}\" '+refs/heads/${resource.masterBranch}:refs/releaser/master'"
+        }
+    }
+    def conflicts = ''
+    dir(workDir) {
+        conflicts = sh(script: """
+            rm -rf '${mergeDir}' '${mergeDir}.out'
+            git worktree prune
+            git worktree add -q --detach '${mergeDir}' refs/releaser/master
+            if ! LC_ALL=C git -C '${mergeDir}' merge --no-commit --no-ff '${ref}' > '${mergeDir}.out' 2>&1; then
+                grep -E '^(CONFLICT|fatal|error)' '${mergeDir}.out' | cut -c1-300 | head -15 || true
+                echo 'merge failed'
+            fi
+            git -C '${mergeDir}' merge --abort > /dev/null 2>&1 || true
+            git worktree remove --force '${mergeDir}'
+            git update-ref -d refs/releaser/master
+            rm -f '${mergeDir}.out'
+        """, returnStdout: true).trim()
+    }
+    if (conflicts) {
+        error("Merging ${ref.replace('^{commit}', '')} into ${resource.masterBranch} would conflict, the stable release would fail there : "
+                + "fix ${resource.masterBranch} (or merge it into ${resource.branch}) first\n${conflicts}")
+    }
+}
+
+/**
  * Checks out, detached, the beta or RC tag a resource is released from and returns its commit. The tag must be a pre-release of the target
  * version ("<artifactId>-<target>-beta-NN", "-RC-NN", or "v<target>-..."), otherwise the release is refused before any change.
  */
@@ -785,7 +818,8 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
         }
         dryRunRefusals << 'no private Nexus repository in the plan for a GitLab resource'
     }
-    if (resource.masterBranch && !remoteBranchSha(workDir, resource.scmUrl, resource.masterBranch)) {
+    def masterMissing = resource.masterBranch && !remoteBranchSha(workDir, resource.scmUrl, resource.masterBranch)
+    if (masterMissing) {
         if (!isDryRun()) {
             error("Branch ${resource.masterBranch} not found on ${resource.scmUrl} : cannot merge ${tag} into it, release refused before any change.")
         }
@@ -845,8 +879,14 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
 
     if (isDryRun()) {
         echo sourceTag ? "[DRY-RUN] Would push tag ${tag} only" : "[DRY-RUN] Would push ${resource.branch} on ${resource.nextSnapshotVersion} and tag ${tag}"
-        if (resource.masterBranch) {
-            echo "[DRY-RUN] Would merge ${tag} into ${resource.masterBranch}"
+        if (resource.masterBranch && !masterMissing) {
+            try {
+                checkMasterMerge(workDir, resource, "${tag}^{commit}")
+                echo "[DRY-RUN] Would merge ${tag} into ${resource.masterBranch} (merged locally without conflict)"
+            } catch (Throwable e) {
+                rethrowIfAborted(e)
+                dryRunRefusals << e.message.readLines().join(' | ')
+            }
         }
         if (sourceTag) {
             echo "[DRY-RUN] Would set the next development version ${resource.nextSnapshotVersion}"
@@ -889,7 +929,7 @@ def releaseResource(String workDir, resource, boolean isAggregate) {
                     published.masterBefore = sh(script: "git rev-parse 'refs/heads/${resource.masterBranch}'", returnStdout: true).trim()
                     runLogged(resource, "Merge of ${tag} into ${resource.masterBranch}", """
                         git checkout '${resource.masterBranch}'
-                        git merge -m "Merge ${tag} into ${resource.masterBranch}" '${tag}^{commit}'
+                        LC_ALL=C git merge -m "Merge ${tag} into ${resource.masterBranch}" '${tag}^{commit}'
                         git push "${authUrl}" '${resource.masterBranch}'
                     """)
                     published.master = sh(script: "git rev-parse 'refs/heads/${resource.masterBranch}'", returnStdout: true).trim()
@@ -1254,7 +1294,7 @@ def checkTagAbsent(String workDir, resource) {
 
 /**
  * Verifies one resource as its release would build it, without committing nor pushing anything : clone, tests (plugins and core), versions
- * set, SNAPSHOT artifacts, compilation and packaging of the release profile, tag. The aggregate is verified on its current POM, which still
+ * set, SNAPSHOT artifacts, compilation and packaging of the release profile, tag, merge into master for a stable version. The aggregate is verified on its current POM, which still
  * references the SNAPSHOT versions of the components of the step : its SNAPSHOT checks are skipped. At a step that only updates its POM,
  * only the clone blocks : the other checks are warnings for the last step. Returns the status (OK, TO_FIX, WARNING), the commit verified
  * (head of the branch at clone time, or commit of the sourceTag the resource is released from) and the result of each check.
@@ -1340,6 +1380,9 @@ def verifyResource(resource, boolean isAggregate) {
             }
             if (plan().releaseType == 'STABLE') {
                 result.checks << runCheck('untested-commits', toFix) { checkUntestedCommits(workDir, resource, result.version, result) }
+            }
+            if (!precheck && !pomOnly && resource.masterBranch) {
+                result.checks << runCheck('master-merge', 'TO_FIX') { checkMasterMerge(workDir, resource, result.commit) }
             }
         }
         cleanWorkTree(workDir)
