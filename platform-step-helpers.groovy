@@ -525,7 +525,8 @@ def setParentVersion(String workDir, String parentVersion) {
  */
 def setResourceVersion(String workDir, resource, String version) {
     dir(workDir) {
-        sh "mvn -s ${env.MAVEN_SETTINGS_XML} -q versions:set -DnewVersion=${version} -DgenerateBackupPoms=false"
+        // Full plugin name: the mirror's group index lacks the 'versions' prefix (global-pom 7 does not declare the plugin)
+        sh "mvn -s ${env.MAVEN_SETTINGS_XML} -q org.codehaus.mojo:versions-maven-plugin:set -DnewVersion=${version} -DgenerateBackupPoms=false"
         sh """
             for xmlFile in webapp/WEB-INF/plugins/*.xml; do
                 [ -f "\$xmlFile" ] || continue
